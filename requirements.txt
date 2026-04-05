@@ -1,4 +1,7 @@
-﻿streamlit
+streamlit
 plotly
 pandas
 openpyxl
+xgboost
+scikit-learn
+numpy
