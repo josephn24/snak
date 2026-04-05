@@ -1,8 +1,11 @@
 import streamlit as st
 import pandas as pd
+import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from xgboost import XGBRegressor
+from sklearn.metrics import mean_squared_error, mean_absolute_error
 
 st.set_page_config(page_title="NorthPeak Foods – Sales Analytics", layout="wide", page_icon="📊")
 
@@ -92,6 +95,7 @@ with st.sidebar:
         "🛍️ Product Family Mix",
         "⚠️ Budget Risk",
         "🔍 Detail Explorer",
+        "🤖 XGBoost Forecast",
     ])
     st.divider()
     st.caption("Data: NorthPeak Foods Masked Pack\nCurrency: kMU (000s)")
@@ -599,3 +603,248 @@ elif page == "🔍 Detail Explorer":
 
     with st.expander("📋 Raw data sample (first 500 rows)"):
         st.dataframe(filtered.head(500), use_container_width=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PAGE 8 – XGBOOST FORECAST
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "🤖 XGBoost Forecast":
+    st.title("XGBoost Revenue Forecast")
+    st.caption("Train an XGBoost model on historical monthly revenue and forecast the remaining FYC months")
+
+    # ── Prepare monthly data ──────────────────────────────────────────────────
+    df_raw = monthly.copy()
+    df_raw["Fiscal_Period"] = pd.to_numeric(df_raw["Fiscal_Period"], errors="coerce")
+    df_raw["Revenue_kMU"]   = pd.to_numeric(df_raw["Revenue_kMU"],   errors="coerce")
+    df_raw["Adj_EBITDA_kMU"] = pd.to_numeric(df_raw["Adj_EBITDA_kMU"], errors="coerce")
+    df_raw["Year_Code"]     = df_raw["Year_Code"].astype(str).str.strip()
+    df_raw = df_raw.dropna(subset=["Fiscal_Period","Revenue_kMU"])
+
+    year_map = {"FYA": 1, "FYB": 2, "FYC": 3}
+    df_raw["Year_Num"] = df_raw["Year_Code"].map(year_map)
+    df_raw = df_raw.sort_values(["Year_Num","Fiscal_Period"]).reset_index(drop=True)
+    df_raw["t"] = range(len(df_raw))  # global time index
+
+    # ── Feature engineering ───────────────────────────────────────────────────
+    df_feat = df_raw.copy()
+    df_feat["lag_1"]      = df_feat["Revenue_kMU"].shift(1)
+    df_feat["lag_2"]      = df_feat["Revenue_kMU"].shift(2)
+    df_feat["lag_12"]     = df_feat["Revenue_kMU"].shift(12)   # same month prior year
+    df_feat["roll_3"]     = df_feat["Revenue_kMU"].shift(1).rolling(3).mean()
+    df_feat["roll_6"]     = df_feat["Revenue_kMU"].shift(1).rolling(6).mean()
+    df_feat["month_sin"]  = np.sin(2 * np.pi * df_feat["Fiscal_Period"] / 12)
+    df_feat["month_cos"]  = np.cos(2 * np.pi * df_feat["Fiscal_Period"] / 12)
+    df_feat = df_feat.dropna()
+
+    features = ["t","Year_Num","Fiscal_Period","lag_1","lag_2","lag_12",
+                "roll_3","roll_6","month_sin","month_cos"]
+    target   = "Revenue_kMU"
+
+    # Train = FYA + FYB, Test = FYC actuals so far
+    train = df_feat[df_feat["Year_Code"].isin(["FYA","FYB"])]
+    test  = df_feat[df_feat["Year_Code"] == "FYC"]
+
+    # ── Sidebar controls ──────────────────────────────────────────────────────
+    with st.sidebar:
+        st.markdown("#### 🤖 Model Settings")
+        n_estimators  = st.slider("Trees (n_estimators)", 50, 500, 200, 50)
+        max_depth      = st.slider("Max Depth", 2, 8, 4)
+        learning_rate  = st.select_slider("Learning Rate", [0.01, 0.05, 0.1, 0.2, 0.3], value=0.1)
+        forecast_months = st.slider("Months to Forecast Ahead", 1, 10, 10)
+
+    # ── Train model ───────────────────────────────────────────────────────────
+    @st.cache_data
+    def train_model(ne, md, lr):
+        model = XGBRegressor(n_estimators=ne, max_depth=md, learning_rate=lr,
+                             random_state=42, verbosity=0)
+        model.fit(train[features], train[target])
+        return model
+
+    model = train_model(n_estimators, max_depth, learning_rate)
+
+    # ── In-sample metrics ─────────────────────────────────────────────────────
+    train_preds = model.predict(train[features])
+    train_rmse  = np.sqrt(mean_squared_error(train[target], train_preds))
+    train_mae   = mean_absolute_error(train[target], train_preds)
+    train_mape  = np.mean(np.abs((train[target].values - train_preds) / train[target].values)) * 100
+
+    # ── Test metrics (FYC actuals) ────────────────────────────────────────────
+    test_has_data = len(test) > 0
+    if test_has_data:
+        test_preds = model.predict(test[features])
+        test_rmse  = np.sqrt(mean_squared_error(test[target], test_preds))
+        test_mae   = mean_absolute_error(test[target], test_preds)
+        test_mape  = np.mean(np.abs((test[target].values - test_preds) / test[target].values)) * 100
+
+    # ── KPI cards ─────────────────────────────────────────────────────────────
+    st.markdown("### Model Performance")
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("Train RMSE (kMU)", f"{train_rmse:,.0f}")
+    with col2:
+        st.metric("Train MAE (kMU)", f"{train_mae:,.0f}")
+    with col3:
+        st.metric("Train MAPE", f"{train_mape:.1f}%")
+    with col4:
+        if test_has_data:
+            st.metric("FYC Test RMSE (kMU)", f"{test_rmse:,.0f}")
+        else:
+            st.metric("FYC Test RMSE", "N/A")
+
+    st.info("""
+    **How to read these:** RMSE and MAE are in kMU — lower is better.
+    MAPE is the average % error per month — under 10% is considered good for sales forecasting.
+    Train metrics show fit on FYA+FYB. Test RMSE shows how well it predicted the FYC months we already have.
+    """)
+
+    # ── Roll-forward forecast for remaining FYC months ────────────────────────
+    fyc_actual_periods = df_raw[df_raw["Year_Code"]=="FYC"]["Fiscal_Period"].tolist()
+    remaining_periods  = [p for p in range(1, 13) if p not in fyc_actual_periods][:forecast_months]
+
+    history = df_raw.copy()
+    future_rows = []
+
+    for period in remaining_periods:
+        last_t    = history["t"].max() + 1
+        lag1      = history["Revenue_kMU"].iloc[-1]
+        lag2      = history["Revenue_kMU"].iloc[-2] if len(history) > 1 else lag1
+        lag12     = history[history["Fiscal_Period"] == period]["Revenue_kMU"].values
+        lag12_val = lag12[-1] if len(lag12) > 0 else history["Revenue_kMU"].mean()
+        roll3     = history["Revenue_kMU"].iloc[-3:].mean()
+        roll6     = history["Revenue_kMU"].iloc[-6:].mean()
+        msin      = np.sin(2 * np.pi * period / 12)
+        mcos      = np.cos(2 * np.pi * period / 12)
+
+        row_feat = pd.DataFrame([{
+            "t": last_t, "Year_Num": 3, "Fiscal_Period": period,
+            "lag_1": lag1, "lag_2": lag2, "lag_12": lag12_val,
+            "roll_3": roll3, "roll_6": roll6,
+            "month_sin": msin, "month_cos": mcos
+        }])
+        pred = model.predict(row_feat)[0]
+
+        month_names = {1:"Jan",2:"Feb",3:"Mar",4:"Apr",5:"May",6:"Jun",
+                       7:"Jul",8:"Aug",9:"Sep",10:"Oct",11:"Nov",12:"Dec"}
+        new_row = pd.DataFrame([{
+            "Year_Code":"FYC","Fiscal_Period":period,
+            "Month_Name": month_names[period],
+            "Revenue_kMU": pred, "Year_Num":3, "t": last_t
+        }])
+        history   = pd.concat([history, new_row], ignore_index=True)
+        future_rows.append({"Fiscal_Period": period, "Month_Name": month_names[period],
+                             "Forecast_kMU": pred})
+
+    forecast_df = pd.DataFrame(future_rows)
+
+    # ── Main forecast chart ───────────────────────────────────────────────────
+    section("Actual vs Predicted vs Forecast")
+
+    fig = go.Figure()
+
+    # FYA actuals
+    fya_d = df_raw[df_raw["Year_Code"]=="FYA"]
+    fig.add_trace(go.Scatter(x=fya_d["Month_Name"], y=fya_d["Revenue_kMU"],
+                              name="FYA Actual", line=dict(color=GREY, dash="dot"), mode="lines+markers"))
+
+    # FYB actuals
+    fyb_d = df_raw[df_raw["Year_Code"]=="FYB"]
+    fig.add_trace(go.Scatter(x=fyb_d["Month_Name"], y=fyb_d["Revenue_kMU"],
+                              name="FYB Actual", line=dict(color=GREEN, dash="dot"), mode="lines+markers"))
+
+    # FYC actuals
+    fyc_d = df_raw[df_raw["Year_Code"]=="FYC"].sort_values("Fiscal_Period")
+    fig.add_trace(go.Scatter(x=fyc_d["Month_Name"], y=fyc_d["Revenue_kMU"],
+                              name="FYC Actual", line=dict(color=BLUE, width=3), mode="lines+markers",
+                              marker=dict(size=8)))
+
+    # FYC model fit on actuals
+    if test_has_data:
+        test_plot = test.copy()
+        test_plot["Predicted"] = test_preds
+        fig.add_trace(go.Scatter(x=test_plot["Month_Name"], y=test_plot["Predicted"],
+                                  name="FYC Model Fit", line=dict(color=AMBER, dash="dash"), mode="lines+markers"))
+
+    # Forecast
+    if len(forecast_df) > 0:
+        fig.add_trace(go.Scatter(x=forecast_df["Month_Name"], y=forecast_df["Forecast_kMU"],
+                                  name="FYC Forecast", line=dict(color=RED, dash="dash", width=3),
+                                  mode="lines+markers", marker=dict(size=8, symbol="diamond")))
+
+    fig.update_layout(plot_bgcolor=BG, paper_bgcolor="white",
+                      yaxis_title="Revenue (kMU)", xaxis_title="Month",
+                      legend=dict(orientation="h", yanchor="bottom", y=1.02))
+    st.plotly_chart(fig, use_container_width=True)
+
+    # ── Forecast table ────────────────────────────────────────────────────────
+    col1, col2 = st.columns(2)
+
+    with col1:
+        section("Remaining FYC Forecast (kMU)")
+        if len(forecast_df) > 0:
+            disp_fc = forecast_df.copy()
+            disp_fc["Forecast_kMU"] = disp_fc["Forecast_kMU"].apply(lambda x: f"{x:,.0f}")
+            st.dataframe(disp_fc[["Month_Name","Forecast_kMU"]].rename(
+                columns={"Month_Name":"Month","Forecast_kMU":"Forecast (kMU)"}),
+                use_container_width=True, hide_index=True)
+
+            total_remaining = forecast_df["Forecast_kMU"].sum()
+            fyc_actual_rev  = df_raw[df_raw["Year_Code"]=="FYC"]["Revenue_kMU"].sum()
+            projected_total = fyc_actual_rev + total_remaining
+            st.metric("Projected FYC Full-Year Revenue", f"{projected_total:,.0f} kMU",
+                      delta=f"{total_remaining:,.0f} kMU still to come")
+        else:
+            st.info("All FYC months have actuals — nothing left to forecast.")
+
+    with col2:
+        section("Feature Importance")
+        importance = pd.DataFrame({
+            "Feature": features,
+            "Importance": model.feature_importances_
+        }).sort_values("Importance", ascending=True)
+
+        feature_labels = {
+            "lag_1": "Last Month Revenue", "lag_2": "2 Months Ago",
+            "lag_12": "Same Month Last Year", "roll_3": "3-Month Rolling Avg",
+            "roll_6": "6-Month Rolling Avg", "month_sin": "Month (sin)",
+            "month_cos": "Month (cos)", "t": "Time Index",
+            "Year_Num": "Fiscal Year", "Fiscal_Period": "Month Number"
+        }
+        importance["Feature"] = importance["Feature"].map(feature_labels)
+
+        fig2 = go.Figure(go.Bar(
+            x=importance["Importance"], y=importance["Feature"],
+            orientation="h", marker_color=BLUE,
+            text=[f"{v:.3f}" for v in importance["Importance"]],
+            textposition="outside"
+        ))
+        fig2.update_layout(plot_bgcolor=BG, paper_bgcolor="white",
+                           xaxis_title="Importance Score", height=380)
+        st.plotly_chart(fig2, use_container_width=True)
+
+    # ── Train vs actual fit chart ─────────────────────────────────────────────
+    section("Model Fit — Predicted vs Actual (Training Data FYA + FYB)")
+    train_plot = train.copy()
+    train_plot["Predicted"] = train_preds
+    train_plot["Label"] = train_plot["Year_Code"] + " " + train_plot["Month_Name"].astype(str)
+
+    fig3 = go.Figure()
+    fig3.add_trace(go.Scatter(x=train_plot["Label"], y=train_plot["Revenue_kMU"],
+                               name="Actual", line=dict(color=BLUE, width=2), mode="lines+markers"))
+    fig3.add_trace(go.Scatter(x=train_plot["Label"], y=train_plot["Predicted"],
+                               name="Predicted", line=dict(color=RED, dash="dash", width=2), mode="lines+markers"))
+    fig3.update_layout(plot_bgcolor=BG, paper_bgcolor="white",
+                       yaxis_title="Revenue (kMU)", xaxis_tickangle=-45)
+    st.plotly_chart(fig3, use_container_width=True)
+
+    # ── Residuals ─────────────────────────────────────────────────────────────
+    section("Residuals (Actual − Predicted)")
+    train_plot["Residual"] = train_plot["Revenue_kMU"] - train_plot["Predicted"]
+    res_colors = [GREEN if v >= 0 else RED for v in train_plot["Residual"]]
+    fig4 = go.Figure(go.Bar(x=train_plot["Label"], y=train_plot["Residual"],
+                             marker_color=res_colors,
+                             text=[f"{v:,.0f}" for v in train_plot["Residual"]],
+                             textposition="outside"))
+    fig4.add_hline(y=0, line_color=GREY, line_dash="dash")
+    fig4.update_layout(plot_bgcolor=BG, paper_bgcolor="white",
+                       yaxis_title="Residual (kMU)", xaxis_tickangle=-45)
+    st.plotly_chart(fig4, use_container_width=True)
+    st.caption("Green bars = model under-predicted (actual was higher). Red bars = model over-predicted. Bars close to zero = good fit.")
